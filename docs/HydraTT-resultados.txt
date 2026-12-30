@@ -1,0 +1,25 @@
+hydrafinal
+S24 START
+BEGIN HydraTT
+RUN HydraTT 48000 65 65 0.85334629 0.87017626 11136
+RUN HydraTT 44100 65 65 0.85272884 0.85272884 4800
+MORPH diff=353.363 error=8.9407e-08
+BLOCK split and panic ok
+SOLO 44100 glide=0 leg=0 first=84 hz=440/880/440 attack=0.8440 tail=0
+SOLO 44100 glide=0 leg=1 first=84 hz=440/880/440 attack=0.2539 tail=0
+SOLO 44100 glide=16 leg=1 first=84 hz=440/880/440 attack=0.2549 tail=0
+PAD 44100 error=0 tails=29.09/41.58/54.43
+SOLO 48000 glide=0 leg=0 first=84 hz=440/880/440 attack=0.8461 tail=0
+SOLO 48000 glide=0 leg=1 first=84 hz=440/880/440 attack=0.2541 tail=0
+SOLO 48000 glide=16 leg=1 first=84 hz=440/880/440 attack=0.2550 tail=0
+PAD 48000 error=0 tails=25.14/36.81/48.19
+NEON mode=-1 peak=0.81586 high=0.001829 ticks=1524494
+NEON mode=0 peak=0.81539 high=0.001205 ticks=1608244
+NEON mode=1 peak=0.81564 high=0.001066 ticks=1760203
+S24 DONE 1 0
+
+hydramem
+S24 START
+BEGIN HydraTT
+MEMTEST HydraTT 1
+S24 DONE 1 0

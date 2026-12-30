@@ -5,6 +5,7 @@
 
 #include "lv2/atom/atom.h"
 #include "lv2/atom/util.h"
+#include "lv2/midi/midi.h"
 #include "lv2/core/lv2.h"
 
 static const char* kUri = "urn:asier:lv2:hydratt";
@@ -155,6 +156,23 @@ enum EnvStage : int32_t {
   ENV_RELEASE_STAGE
 };
 
+struct Voice {
+  float osc1_phase;
+  float osc2_phase;
+  float sub_phase;
+  float env;
+  float velocity_gain;
+  float note_hz_target;
+  float note_hz_current;
+  float svf_lp;
+  float svf_bp;
+  uint32_t rng;
+  uint8_t active_note;
+  int32_t stage;
+  uint64_t age;
+  float last_fm;
+};
+
 struct Plugin {
   float sr;
   float* out_l;
@@ -163,20 +181,15 @@ struct Plugin {
   const float* controls[kParamCount];
   float smooth[kParamCount];
 
-  float osc1_phase;
-  float osc2_phase;
-  float sub_phase;
-  float lfo_phase;
-  float env;
-  float velocity_gain;
-  float pitch_bend;
-  float note_hz_target;
-  float note_hz_current;
-  float svf_lp;
-  float svf_bp;
-  uint32_t rng;
-  uint8_t active_note;
-  int32_t stage;
+  Voice voices[128]; // One retriggerable slot per MIDI key, shared across channels.
+  uint8_t held[128], velocity[128];
+  int count, limit;
+  uint64_t serial;
+  float lfo_phase, pitch_bend;
+  uint32_t midi_type;
+  const float *legato, *poly, *tables, *morph;
+  float blend;
+  float bank[9][1025];
 };
 
 static constexpr float kPi = 3.14159265358979323846f;
@@ -254,23 +267,57 @@ static int control_switch(float x) {
   return x >= 0.5f ? 1 : 0;
 }
 
-static uint32_t next_u32(Plugin* p) {
+static uint32_t next_u32(Voice* p) {
   p->rng = p->rng * 1664525u + 1013904223u;
   return p->rng;
 }
 
-static float frand(Plugin* p) {
+static float frand(Voice* p) {
   return ((next_u32(p) >> 8) & 0xFFFFu) / 32768.0f - 1.0f;
 }
 
-static float osc_wave(float phase, int wave, float shape, float pw) {
+// Quadratic correction on either side of a discontinuity.
+static float blep(float t,float dt) {
+  if (t<dt) { float u=1-t/dt; return -u*u; }
+  if (t>1-dt) { float u=1+(t-1)/dt; return u*u; }
+  return 0;
+}
+
+// Octave banks with 1..256 harmonics and at least four points per
+// highest partial. Build once outside run. Interpolate phase and bands.
+static void build_bank(Plugin* p) {
+  for (int i=0;i<1024;i++) {
+    double sum=0;
+    int h=1;
+    for (int band=0;band<9;band++) {
+      for (;h<=(1<<band);h++)
+        sum-=2.*sin(6.283185307179586*i*h/1024.)/(3.141592653589793*h);
+      p->bank[band][i]=(float)sum;
+    }
+  }
+  for (auto& row:p->bank) row[1024]=row[0];
+}
+
+static float lookup(const Plugin* p,float phase,float dt) {
+  float octave=clamp(log2f(.5f/dt)-1.f,0.f,8.f);
+  int k=(int)octave;
+  float index=phase>=1.f ? 0.f : phase*1024.f;
+  int i=(int)index;
+  auto at=[&](int band){
+    const float* t=p->bank[band];
+    return t[i]+(index-i)*(t[i+1]-t[i]);
+  };
+  return k==8 ? at(8) : at(k)+(octave-k)*(at(k+1)-at(k));
+}
+static float osc_wave(const Plugin* p,float phase, int wave, float shape, float pw,float dt) {
   phase = wrap_phase01(phase);
   wave = wave < 0 ? 0 : (wave > 4 ? 4 : wave);
   shape = clamp(shape, 0.0f, 1.0f);
   pw = clamp(pw, 0.05f, 0.95f);
 
   const float sine = sinf(kTwoPi * phase);
-  const float saw = phase * 2.0f - 1.0f;
+  const bool table=p->tables && control_switch(*p->tables);
+  const float saw = (wave==1 || wave==3) ? 0.f : (table ? lookup(p,phase,dt) : phase*2-1-blep(phase,dt));
   const float tri = 1.0f - 4.0f * fabsf(phase - 0.5f);
 
   switch (wave) {
@@ -284,7 +331,9 @@ static float osc_wave(float phase, int wave, float shape, float pw) {
     }
     case 2: {
       const float width = clamp(pw + (shape - 0.5f) * 0.45f, 0.05f, 0.95f);
-      return phase < width ? 1.0f : -1.0f;
+      const float edge=wrap_phase01(phase-width);
+      if (table) return lookup(p,edge,dt)-saw+2*width-1;
+      return (phase<width ? 1.f : -1.f)+blep(phase,dt)-blep(edge,dt);
     }
     case 3: {
       return clamp(sine + sinf(kTwoPi * phase * 2.0f) * shape * 0.25f, -1.0f, 1.0f);
@@ -296,9 +345,8 @@ static float osc_wave(float phase, int wave, float shape, float pw) {
   }
 }
 
-static float process_filter(Plugin* p, float x, float cutoff_hz, float resonance, int mode) {
+static float process_filter(Voice* p, float sr, float x, float cutoff_hz, float resonance, int mode) {
   x = finite_or(x, 0.0f);
-  const float sr = sample_rate(p);
   cutoff_hz = clamp(cutoff_hz, kMinCutoff, sr * kNyquistSafety);
   resonance = clamp(resonance, 0.0f, 1.0f);
   mode = mode < 0 ? 0 : (mode > 2 ? 2 : mode);
@@ -327,12 +375,7 @@ static float process_filter(Plugin* p, float x, float cutoff_hz, float resonance
 static void init_plugin(Plugin* p, float sr) {
   memset(p, 0, sizeof(Plugin));
   p->sr = sr;
-  p->rng = 0x48594452u;
-  p->velocity_gain = 1.0f;
-  p->note_hz_target = 110.0f;
-  p->note_hz_current = 110.0f;
-  p->active_note = 60u;
-  p->stage = ENV_IDLE;
+  build_bank(p);
   for (uint32_t i = 0; i < kParamCount; ++i) {
     p->controls[i] = nullptr;
     p->smooth[i] = kParamDefs[i].def;
@@ -341,75 +384,80 @@ static void init_plugin(Plugin* p, float sr) {
 
 static void reset_dsp_state(Plugin* p) {
   if (!p) return;
-  p->osc1_phase = 0.0f;
-  p->osc2_phase = 0.0f;
-  p->sub_phase = 0.0f;
-  p->lfo_phase = 0.0f;
-  p->env = 0.0f;
-  p->velocity_gain = 1.0f;
-  p->pitch_bend = 0.0f;
-  p->note_hz_target = 110.0f;
-  p->note_hz_current = 110.0f;
-  p->svf_lp = 0.0f;
-  p->svf_bp = 0.0f;
-  p->rng = 0x48594452u;
-  p->active_note = 60u;
-  p->stage = ENV_IDLE;
+  p->count=0;
+  p->serial=0;
+  p->blend=p->morph ? clamp(*p->morph,0,1) : 0;
+  p->limit=1;
+  p->pitch_bend=p->lfo_phase=0;
+  memset(p->voices,0,sizeof(p->voices));
+  for (unsigned i=0;i<kParamCount;++i) {
+    auto d=kParamDefs[i];
+    p->smooth[i]=p->controls[i]?clamp(finite_or(*p->controls[i],d.def),d.min,d.max):d.def;
+  }
 }
 
-static void note_on(Plugin* p, uint8_t note, float velocity) {
-  if (!p) return;
-  p->active_note = note;
-  p->note_hz_target = clamp(midi_to_hz(static_cast<int>(note)), 10.0f, sample_rate(p) * kNyquistSafety);
-  if (p->stage == ENV_IDLE || p->smooth[P_GLIDE_MS] <= 0.001f) {
-    p->note_hz_current = p->note_hz_target;
+static void trigger(Plugin* p,Voice& v,int key,bool legato) {
+  const bool fresh=v.stage==ENV_IDLE;
+  if (fresh) {
+    v=Voice{};
+    v.rng=0x48594452u+(uint32_t)(&v-p->voices);
   }
-  const float vel_amt = clamp(p->smooth[P_VELOCITY_AMT], 0.0f, 1.0f);
-  velocity = clamp(velocity, 0.0f, 1.0f);
-  p->velocity_gain = clamp((1.0f - vel_amt) + velocity * vel_amt, 0.0f, 1.0f);
-  if (control_switch(p->smooth[P_OSC_SYNC])) {
-    p->osc1_phase = 0.0f;
-    p->osc2_phase = 0.0f;
-    p->sub_phase = 0.0f;
-  }
-  p->stage = ENV_ATTACK_STAGE;
+  v.age=++p->serial;
+  v.active_note=key;
+  v.note_hz_target=clamp(midi_to_hz(key),10.f,p->sr*kNyquistSafety);
+  if (fresh || p->smooth[P_GLIDE_MS]<=.001f) v.note_hz_current=v.note_hz_target;
+  const float a=p->smooth[P_VELOCITY_AMT];
+  v.velocity_gain=1-a+a*p->velocity[key]/127.f;
+  if (legato && !fresh && v.stage!=ENV_RELEASE_STAGE) return;
+  if (control_switch(p->smooth[P_OSC_SYNC]))
+    v.osc1_phase=v.osc2_phase=v.sub_phase=v.last_fm=0;
+  v.stage=ENV_ATTACK_STAGE;
 }
 
-static void note_off(Plugin* p, uint8_t note) {
-  if (!p) return;
-  if (note == p->active_note || note > 127u) {
-    if (p->stage != ENV_IDLE) {
-      p->stage = ENV_RELEASE_STAGE;
+static void dispatch(Plugin* p,const uint8_t* m) {
+  const int status=m[0]&240, key=m[1], value=m[2];
+  if (key>127 || value>127) return;
+  if (status==224) {p->pitch_bend=((value<<7)+key-8192)/8192.f;return;}
+  if (status==176 && (key==120 || key==123)) {
+    p->count=0;
+    for (auto& v:p->voices) if(v.stage!=ENV_IDLE)
+      v.stage=key==120 ? ENV_IDLE : ENV_RELEASE_STAGE;
+    return;
+  }
+  if (status!=128 && status!=144) return;
+  const bool on=status==144 && value;
+  const bool leg=p->legato && control_switch(*p->legato);
+  if (p->limit==1) {
+    int i=0;
+    while(i<p->count && p->held[i]!=key) ++i;
+    const bool top=i==p->count-1;
+    if (i<p->count) {
+      --p->count;
+      memmove(p->held+i,p->held+i+1,p->count-i);
+    } else if (!on) return;
+    if (on) {
+      p->held[p->count++]=key;
+      p->velocity[key]=value;
+      trigger(p,p->voices[0],key,leg && p->count>1);
+    } else if (top) {
+      if (p->count) trigger(p,p->voices[0],p->held[p->count-1],leg);
+      else p->voices[0].stage=ENV_RELEASE_STAGE;
     }
+    return;
   }
-}
-
-static void handle_midi(Plugin* p) {
-  if (!p || !p->midi_in) return;
-  if (p->midi_in->atom.size < 8u) return;
-
-  LV2_ATOM_SEQUENCE_FOREACH(p->midi_in, ev) {
-    const uint8_t* msg = reinterpret_cast<const uint8_t*>(ev + 1);
-    if (ev->body.size < 1u) continue;
-    const uint8_t status = msg[0] & 0xF0u;
-
-    if (status == 0x90u && ev->body.size >= 3u) {
-      if (msg[2] > 0u) {
-        note_on(p, msg[1], static_cast<float>(msg[2]) / 127.0f);
-      } else {
-        note_off(p, msg[1]);
-      }
-    } else if (status == 0x80u && ev->body.size >= 3u) {
-      note_off(p, msg[1]);
-    } else if (status == 0xE0u && ev->body.size >= 3u) {
-      const int bend14 = (static_cast<int>(msg[2]) << 7) | static_cast<int>(msg[1]);
-      p->pitch_bend = clamp(static_cast<float>(bend14 - 8192) / 8192.0f, -1.0f, 1.0f);
-    } else if (status == 0xB0u && ev->body.size >= 3u) {
-      if (msg[1] == 120u || msg[1] == 123u) {
-        note_off(p, 255u);
-      }
-    }
+  Voice *same=nullptr,*idle=nullptr,*tail=nullptr,*old=nullptr;
+  for (int i=0;i<p->limit;i++) {
+    Voice* v=p->voices+i;
+    if (v->stage==ENV_IDLE) {if(!idle) idle=v;continue;}
+    if (v->active_note==key) same=v;
+    if (v->stage==ENV_RELEASE_STAGE && (!tail || v->env<tail->env)) tail=v;
+    if (!old || v->age<old->age) old=v;
   }
+  if (!on) {if (same) same->stage=ENV_RELEASE_STAGE;return;}
+  Voice* v=same?same:idle?idle:tail?tail:old;
+  if (!same) v->stage=ENV_IDLE;
+  p->velocity[key]=value;
+  trigger(p,*v,key,false);
 }
 
 static void smooth_params(Plugin* p, float smooth_step) {
@@ -429,10 +477,10 @@ static void smooth_params(Plugin* p, float smooth_step) {
   }
 }
 
-static float update_env(Plugin* p, float atk_ms, float dec_ms, float sus, float rel_ms) {
-  const float atk_step = 1.0f - time_coef_ms(p, atk_ms);
-  const float dec_step = 1.0f - time_coef_ms(p, dec_ms);
-  const float rel_step = 1.0f - time_coef_ms(p, rel_ms);
+static float update_env(const Plugin* owner, Voice* p, float atk_ms, float dec_ms, float sus, float rel_ms) {
+  const float atk_step = 1.0f - time_coef_ms(owner, atk_ms);
+  const float dec_step = 1.0f - time_coef_ms(owner, dec_ms);
+  const float rel_step = 1.0f - time_coef_ms(owner, rel_ms);
   sus = clamp(sus, 0.0f, 1.0f);
 
   switch (p->stage) {
@@ -469,11 +517,17 @@ static float update_env(Plugin* p, float atk_ms, float dec_ms, float sus, float 
   return p->env;
 }
 
-static LV2_Handle instantiate(const LV2_Descriptor*, double rate, const char*, const LV2_Feature* const*) {
+static LV2_Handle instantiate(const LV2_Descriptor*, double rate, const char*, const LV2_Feature* const* features) {
   Plugin* p = static_cast<Plugin*>(malloc(sizeof(Plugin)));
   if (!p) return nullptr;
   const float sr = (finite_double(rate) && rate >= 1000.0 && rate <= 384000.0) ? static_cast<float>(rate) : kRefSampleRate;
   init_plugin(p, sr);
+  struct Map {void* handle; uint32_t (*map)(void*,const char*);};
+  for(auto f=features;f && *f; ++f)
+    if ((*f)->data && !strcmp((*f)->URI,"http://lv2plug.in/ns/ext/urid#map")) {
+      auto map=static_cast<const Map*>((*f)->data);
+      if(map->map) p->midi_type=map->map(map->handle,LV2_MIDI__MidiEvent);
+    }
   return p;
 }
 
@@ -482,6 +536,10 @@ static void connect_port(LV2_Handle instance, uint32_t port, void* data) {
   if (!p) return;
 
   switch (port) {
+    case 32: p->legato=static_cast<const float*>(data);break;
+    case 33: p->poly=static_cast<const float*>(data);break;
+    case 34: p->tables=static_cast<const float*>(data);break;
+    case 35: p->morph=static_cast<const float*>(data);break;
     case MIDI_IN:
       p->midi_in = static_cast<const LV2_Atom_Sequence*>(data);
       break;
@@ -589,80 +647,119 @@ static void run(LV2_Handle instance, uint32_t nframes) {
   Plugin* p = static_cast<Plugin*>(instance);
   if (!p || !p->out_l || !p->out_r) return;
 
-  handle_midi(p);
+  if (!nframes) return;
+  const int limit=p->poly ? nearest_int(clamp(*p->poly,1,128)):1;
+  if (p->limit!=limit) {
+    p->count=0;
+    if (limit==1 || p->limit==1) memset(p->voices,0,sizeof(p->voices));
+    else for(int j=limit;j<p->limit;++j) p->voices[j].stage=ENV_IDLE;
+    p->limit=limit;
+  }
+  const auto* seq=p->midi_in;
+  size_t bytes=seq && seq->atom.size>=8 ? seq->atom.size-8 : 0;
+  auto next=bytes ? reinterpret_cast<const uint8_t*>(seq)+sizeof(LV2_Atom)+8 : nullptr;
+  const float gain=1.f/sqrtf((float)limit);
 
   const float sr = sample_rate(p);
   const float smooth_step = 1.0f - time_coef_ms(p, 8.0f);
 
   for (uint32_t i = 0; i < nframes; ++i) {
     smooth_params(p, smooth_step);
-
-    const float atk_ms = p->smooth[P_ENV_ATTACK];
-    const float dec_ms = p->smooth[P_ENV_DECAY];
-    const float sus = p->smooth[P_ENV_SUSTAIN];
-    const float rel_ms = p->smooth[P_ENV_RELEASE];
-    const float env = update_env(p, atk_ms, dec_ms, sus, rel_ms);
-
-    const float glide_ms = p->smooth[P_GLIDE_MS];
-    if (glide_ms > 0.001f) {
-      const float glide_step = 1.0f - time_coef_ms(p, glide_ms);
-      p->note_hz_current += (p->note_hz_target - p->note_hz_current) * glide_step;
-    } else {
-      p->note_hz_current = p->note_hz_target;
+    const float morph=p->morph ? clamp(*p->morph,0,1) : 0;
+    p->blend+=(morph-p->blend)*smooth_step;
+    if (fabsf(morph-p->blend)<1e-6f) p->blend=morph;
+    while(bytes>=sizeof(LV2_Atom_Event)) {
+      const auto* ev=reinterpret_cast<const LV2_Atom_Event*>(next);
+      if (ev->time.frames>i) break;
+      const size_t padded=(size_t(ev->body.size)+7)&~size_t(7);
+      if (padded>bytes-sizeof(*ev)) {bytes=0;break;}
+      if (ev->body.size>=3 && (!p->midi_type || ev->body.type==p->midi_type))
+        dispatch(p,next+sizeof(*ev));
+      next+=sizeof(*ev)+padded;
+      bytes-=sizeof(*ev)+padded;
     }
+    p->lfo_phase=wrap_phase01(p->lfo_phase+p->smooth[P_LFO_RATE]/sr);
+    const float lfo=sinf(kTwoPi*p->lfo_phase);
+    float mix=0;
+    for(int slot=0;slot<limit;++slot) {
+    Voice* v=p->voices+slot;
+    if (v->stage==ENV_IDLE) continue;
 
-    const float base_hz = clamp(p->note_hz_current * semitone_ratio(p->pitch_bend * 2.0f), 10.0f, sr * kNyquistSafety);
-    const float osc1_pitch = static_cast<float>(nearest_int(p->smooth[P_OSC1_OCT])) * 12.0f + static_cast<float>(nearest_int(p->smooth[P_OSC1_SEMI])) + p->smooth[P_OSC1_DETUNE] * 0.01f;
-    const float osc2_pitch = static_cast<float>(nearest_int(p->smooth[P_OSC2_OCT])) * 12.0f + static_cast<float>(nearest_int(p->smooth[P_OSC2_SEMI])) + p->smooth[P_OSC2_DETUNE] * 0.01f;
+      const float atk_ms = p->smooth[P_ENV_ATTACK];
+      const float dec_ms = p->smooth[P_ENV_DECAY];
+      const float sus = p->smooth[P_ENV_SUSTAIN];
+      const float rel_ms = p->smooth[P_ENV_RELEASE];
+      const float env = update_env(p, v, atk_ms, dec_ms, sus, rel_ms);
 
-    float osc1_hz = clamp(base_hz * semitone_ratio(osc1_pitch), 10.0f, sr * kNyquistSafety);
-    float osc2_hz = clamp(base_hz * semitone_ratio(osc2_pitch), 10.0f, sr * kNyquistSafety);
-    float sub_hz = clamp(base_hz * 0.5f, 10.0f, sr * kNyquistSafety);
+      const float glide_ms = p->smooth[P_GLIDE_MS];
+      if (glide_ms > 0.001f) {
+        const float glide_step = 1.0f - time_coef_ms(p, glide_ms);
+        v->note_hz_current += (v->note_hz_target - v->note_hz_current) * glide_step;
+      } else {
+        v->note_hz_current = v->note_hz_target;
+      }
 
-    p->lfo_phase = wrap_phase01(p->lfo_phase + p->smooth[P_LFO_RATE] / sr);
-    const float lfo = sinf(kTwoPi * p->lfo_phase);
-    const float lfo_depth = clamp(p->smooth[P_LFO_DEPTH], 0.0f, 1.0f);
-    const float pw_mod = clamp(p->smooth[P_OSC1_PW] + lfo * lfo_depth * 0.20f, 0.05f, 0.95f);
+      const float base_hz = clamp(v->note_hz_current * semitone_ratio(p->pitch_bend * 2.0f), 10.0f, sr * kNyquistSafety);
+      const float osc1_pitch = static_cast<float>(nearest_int(p->smooth[P_OSC1_OCT])) * 12.0f + static_cast<float>(nearest_int(p->smooth[P_OSC1_SEMI])) + p->smooth[P_OSC1_DETUNE] * 0.01f;
+      const float osc2_pitch = static_cast<float>(nearest_int(p->smooth[P_OSC2_OCT])) * 12.0f + static_cast<float>(nearest_int(p->smooth[P_OSC2_SEMI])) + p->smooth[P_OSC2_DETUNE] * 0.01f;
 
-    const float osc1_prev = p->osc1_phase;
-    p->osc1_phase = wrap_phase01(p->osc1_phase + osc1_hz / sr);
-    const bool osc1_wrapped = p->osc1_phase < osc1_prev;
-    if (osc1_wrapped && control_switch(p->smooth[P_OSC_SYNC])) {
-      p->osc2_phase = 0.0f;
-    } else {
-      p->osc2_phase = wrap_phase01(p->osc2_phase + osc2_hz / sr);
+      float osc1_hz = clamp(base_hz * semitone_ratio(osc1_pitch), 10.0f, sr * kNyquistSafety);
+      float osc2_hz = clamp(base_hz * semitone_ratio(osc2_pitch), 10.0f, sr * kNyquistSafety);
+      float sub_hz = clamp(base_hz * 0.5f, 10.0f, sr * kNyquistSafety);
+
+      const float lfo_depth = clamp(p->smooth[P_LFO_DEPTH], 0.0f, 1.0f);
+      const float pw_mod = clamp(p->smooth[P_OSC1_PW] + lfo * lfo_depth * 0.20f, 0.05f, 0.95f);
+
+      const float osc1_prev = v->osc1_phase;
+      v->osc1_phase = wrap_phase01(v->osc1_phase + osc1_hz / sr);
+      const bool osc1_wrapped = v->osc1_phase < osc1_prev;
+      const float step1=osc1_hz/sr,step2=osc2_hz/sr;
+      const bool reset=osc1_wrapped && control_switch(p->smooth[P_OSC_SYNC]);
+      const float free_phase=wrap_phase01(v->osc2_phase+step2);
+      const float after=clamp(v->osc1_phase/step1,0,1);
+      v->osc2_phase=reset ? after*step2 : free_phase;
+      v->sub_phase=wrap_phase01(v->sub_phase+sub_hz/sr);
+      const int wave2=nearest_int(p->smooth[P_OSC2_WAVE]);
+      const float shape=p->smooth[P_OSC1_SHAPE];
+      auto slave=[&](float t){return osc_wave(p,t,wave2,shape,pw_mod,step2);};
+      float osc2=slave(v->osc2_phase);
+      if (reset) {
+        // Fractional reset: blend the continuation and the restarted waveform.
+        const float residual=1-after;
+        osc2+=(slave(free_phase)-osc2)*.5f*residual*residual;
+      }
+      const float fm=osc2*p->smooth[P_FM_AMOUNT]*p->smooth[P_FM_AMOUNT]*.18f;
+      const int wave1=nearest_int(p->smooth[P_OSC1_WAVE]);
+      const float dt=clamp(fabsf(step1+fm-v->last_fm),step1,.49f);
+      v->last_fm=fm;
+      float osc1=osc_wave(p,v->osc1_phase+fm,wave1,shape,pw_mod,dt);
+      if (p->blend>0 && wave1!=wave2) {
+        const float dest=osc_wave(p,v->osc1_phase+fm,wave2,shape,pw_mod,dt);
+        osc1+=p->blend*(dest-osc1);
+      }
+      const float sub = sinf(kTwoPi * v->sub_phase);
+      const float noise = frand(v) * 0.45f;
+
+      const float bal = clamp(p->smooth[P_MIX_BALANCE], -1.0f, 1.0f);
+      const float w1 = 0.5f * (1.0f - bal);
+      const float w2 = 0.5f * (1.0f + bal);
+      float signal = osc1 * w1 + osc2 * w2 * p->smooth[P_OSC2_LEVEL] + sub * p->smooth[P_SUB_LEVEL] + noise * p->smooth[P_NOISE_LEVEL];
+
+      signal *= env * v->velocity_gain;
+
+      const float env_cut = p->smooth[P_FILTER_ENV_AMT] * env;
+      const float lfo_cut = lfo * lfo_depth * 12.0f;
+      const float cutoff = clamp(p->smooth[P_FILTER_CUTOFF] * semitone_ratio(env_cut + lfo_cut), kMinCutoff, sr * kNyquistSafety);
+      const int fmode = nearest_int(p->smooth[P_FILTER_MODE]);
+      signal = process_filter(v, sr, signal, cutoff, p->smooth[P_FILTER_RESONANCE], fmode);
+
+      const float drive = clamp(p->smooth[P_DRIVE], 0.0f, 1.0f);
+      if (drive > 0.0001f) {
+        signal = soft_clip(signal * (1.0f + drive * 10.0f)) / (1.0f + drive * 0.8f);
+      }
+      mix+=finite_or(signal,0.f);
     }
-    p->sub_phase = wrap_phase01(p->sub_phase + sub_hz / sr);
-
-    const int wave2 = nearest_int(p->smooth[P_OSC2_WAVE]);
-    const float osc2 = osc_wave(p->osc2_phase, wave2, p->smooth[P_OSC1_SHAPE], pw_mod);
-    const float fm = osc2 * (p->smooth[P_FM_AMOUNT] * p->smooth[P_FM_AMOUNT] * 0.18f);
-    const int wave1 = nearest_int(p->smooth[P_OSC1_WAVE]);
-    const float osc1 = osc_wave(wrap_phase01(p->osc1_phase + fm), wave1, p->smooth[P_OSC1_SHAPE], pw_mod);
-    const float sub = sinf(kTwoPi * p->sub_phase);
-    const float noise = frand(p) * 0.45f;
-
-    const float bal = clamp(p->smooth[P_MIX_BALANCE], -1.0f, 1.0f);
-    const float w1 = 0.5f * (1.0f - bal);
-    const float w2 = 0.5f * (1.0f + bal);
-    float signal = osc1 * w1 + osc2 * w2 * p->smooth[P_OSC2_LEVEL] + sub * p->smooth[P_SUB_LEVEL] + noise * p->smooth[P_NOISE_LEVEL];
-
-    signal *= env * p->velocity_gain;
-
-    const float env_cut = p->smooth[P_FILTER_ENV_AMT] * env;
-    const float lfo_cut = lfo * lfo_depth * 12.0f;
-    const float cutoff = clamp(p->smooth[P_FILTER_CUTOFF] * semitone_ratio(env_cut + lfo_cut), kMinCutoff, sr * kNyquistSafety);
-    const int fmode = nearest_int(p->smooth[P_FILTER_MODE]);
-    signal = process_filter(p, signal, cutoff, p->smooth[P_FILTER_RESONANCE], fmode);
-
-    const float drive = clamp(p->smooth[P_DRIVE], 0.0f, 1.0f);
-    if (drive > 0.0001f) {
-      signal = soft_clip(signal * (1.0f + drive * 10.0f)) / (1.0f + drive * 0.8f);
-    }
-    signal = clamp(finite_or(signal, 0.0f), -1.0f, 1.0f);
-
-    p->out_l[i] = signal;
-    p->out_r[i] = signal;
+    p->out_l[i]=p->out_r[i]=clamp(mix*gain,-1.f,1.f);
   }
 }
 

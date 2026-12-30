@@ -19,7 +19,7 @@
     mod:brand "TTLab" ;
     mod:label "HydraTT" ;
     lv2:minorVersion 0 ;
-    lv2:microVersion 1 ;
+    lv2:microVersion 2 ;
 
     lv2:port
     [ a atom:AtomPort, lv2:InputPort ; lv2:index 0 ; lv2:symbol "midi_in" ; lv2:name "MIDI In" ; lv2:designation lv2:control ; atom:bufferType atom:Sequence ; atom:supports midi:MidiEvent ] ,
@@ -61,4 +61,8 @@
     [ a lv2:InputPort, lv2:ControlPort ; lv2:index 28 ; lv2:symbol "lfo_depth" ; lv2:name "LFO_Depth" ; lv2:shortName "LFOdep" ; s24:graphic s24:modulation ; s24:role s24:depth ; lv2:default 0.28 ; lv2:minimum 0.00 ; lv2:maximum 1.00 ] ,
     [ a lv2:InputPort, lv2:ControlPort ; lv2:index 29 ; lv2:symbol "velocity_amt" ; lv2:name "Velocity_Amount" ; lv2:shortName "Vel" ; lv2:default 0.70 ; lv2:minimum 0.00 ; lv2:maximum 1.00 ] ,
     [ a lv2:InputPort, lv2:ControlPort ; lv2:index 30 ; lv2:symbol "drive" ; lv2:name "Drive" ; lv2:shortName "Drive" ; s24:graphic s24:saturation ; s24:role s24:drive ; lv2:default 0.16 ; lv2:minimum 0.00 ; lv2:maximum 1.00 ] ,
-    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 31 ; lv2:symbol "glide_ms" ; lv2:name "Glide_ms" ; lv2:shortName "Glide" ; units:unit units:ms ; lv2:default 0.00 ; lv2:minimum 0.00 ; lv2:maximum 500.00 ] .
+    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 31 ; lv2:symbol "glide_ms" ; lv2:name "Glide_ms" ; lv2:shortName "Glide" ; units:unit units:ms ; lv2:default 0.00 ; lv2:minimum 0.00 ; lv2:maximum 500.00 ] ,
+    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 32 ; lv2:symbol "legato" ; lv2:name "Mono Legato" ; lv2:shortName "Legato" ; lv2:portProperty lv2:integer, lv2:toggled ; lv2:default 0 ; lv2:minimum 0 ; lv2:maximum 1 ] ,
+    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 33 ; lv2:symbol "voices" ; lv2:name "Voices" ; lv2:shortName "Voices" ; lv2:portProperty lv2:integer ; lv2:default 1 ; lv2:minimum 1 ; lv2:maximum 128 ] ,
+    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 34 ; lv2:symbol "tables" ; lv2:name "Band Tables" ; lv2:shortName "Tables" ; lv2:portProperty lv2:integer, lv2:toggled ; lv2:default 0 ; lv2:minimum 0 ; lv2:maximum 1 ] ,
+    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 35 ; lv2:symbol "morph" ; lv2:name "Wave Morph" ; lv2:shortName "Morph" ; lv2:default 0.00 ; lv2:minimum 0.00 ; lv2:maximum 1.00 ] .
