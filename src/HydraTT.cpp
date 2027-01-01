@@ -460,27 +460,9 @@ static void dispatch(Plugin* p,const uint8_t* m) {
   trigger(p,*v,key,false);
 }
 
-static void smooth_params(Plugin* p, float smooth_step) {
-  for (uint32_t i = 0; i < kParamCount; ++i) {
-    const ParamDef* def = &kParamDefs[i];
-    float target = p->controls[i] ? *p->controls[i] : def->def;
-    target = clamp(target, def->min, def->max);
 
-    if (kDiscreteParam[i]) {
-      target = clamp(static_cast<float>(nearest_int(target)), def->min, def->max);
-      p->smooth[i] = target;
-    } else {
-      target = quantize_2(target);
-      p->smooth[i] += (target - p->smooth[i]) * smooth_step;
-      p->smooth[i] = zap(clamp(p->smooth[i], def->min, def->max));
-    }
-  }
-}
 
-static float update_env(const Plugin* owner, Voice* p, float atk_ms, float dec_ms, float sus, float rel_ms) {
-  const float atk_step = 1.0f - time_coef_ms(owner, atk_ms);
-  const float dec_step = 1.0f - time_coef_ms(owner, dec_ms);
-  const float rel_step = 1.0f - time_coef_ms(owner, rel_ms);
+static float update_env(Voice* p, float atk_step, float dec_step, float sus, float rel_step) {
   sus = clamp(sus, 0.0f, 1.0f);
 
   switch (p->stage) {
@@ -663,8 +645,39 @@ static void run(LV2_Handle instance, uint32_t nframes) {
   const float sr = sample_rate(p);
   const float smooth_step = 1.0f - time_coef_ms(p, 8.0f);
 
+  // LV2 controls are scalar per block. Keep smoothing sample-accurate until
+  // the original recurrence reaches a fixed point. No epsilon or snapping.
+  float attack=0, decay=0, release=0, glide_step=0;
+  float ratio1=1, ratio2=1;
+  unsigned moving[kParamCount], active=0;
+  float block_target[kParamCount];
+  for (unsigned j=0; j<kParamCount; ++j) {
+    const auto& d=kParamDefs[j];
+    const float raw = clamp(p->controls[j]?*p->controls[j]:d.def, d.min, d.max);
+    block_target[j]=kDiscreteParam[j]?float(nearest_int(raw)):quantize_2(raw);
+  }
+  auto advance_control = [&](unsigned i) {
+    const ParamDef* def = &kParamDefs[i];
+    const float target=block_target[i];
+
+    if (kDiscreteParam[i]) {
+      p->smooth[i] = clamp(target, def->min, def->max);
+    } else {
+
+      p->smooth[i] += (target - p->smooth[i]) * smooth_step;
+      p->smooth[i] = zap(clamp(p->smooth[i], def->min, def->max));
+    }
+  };
   for (uint32_t i = 0; i < nframes; ++i) {
-    smooth_params(p, smooth_step);
+    if (!i) {
+      for (unsigned j=0; j<kParamCount; ++j) {
+        const float before=p->smooth[j];
+        advance_control(j);
+        if (p->smooth[j]!=before) moving[active++]=j;
+      }
+    } else {
+      for (unsigned j=0; j<active; ++j) advance_control(moving[j]);
+    }
     const float morph=p->morph ? clamp(*p->morph,0,1) : 0;
     p->blend+=(morph-p->blend)*smooth_step;
     if (fabsf(morph-p->blend)<1e-6f) p->blend=morph;
@@ -680,31 +693,38 @@ static void run(LV2_Handle instance, uint32_t nframes) {
     }
     p->lfo_phase=wrap_phase01(p->lfo_phase+p->smooth[P_LFO_RATE]/sr);
     const float lfo=sinf(kTwoPi*p->lfo_phase);
+    // All voices share the envelope controls and tuning offsets.
+    if (!i || active) {
+      attack=1.f-time_coef_ms(p,p->smooth[P_ENV_ATTACK]);
+      decay=1.f-time_coef_ms(p,p->smooth[P_ENV_DECAY]);
+      release=1.f-time_coef_ms(p,p->smooth[P_ENV_RELEASE]);
+      glide_step=1.f-time_coef_ms(p,p->smooth[P_GLIDE_MS]);
+      const float osc1_pitch = static_cast<float>(nearest_int(p->smooth[P_OSC1_OCT])) * 12.0f + static_cast<float>(nearest_int(p->smooth[P_OSC1_SEMI])) + p->smooth[P_OSC1_DETUNE] * 0.01f;
+      const float osc2_pitch = static_cast<float>(nearest_int(p->smooth[P_OSC2_OCT])) * 12.0f + static_cast<float>(nearest_int(p->smooth[P_OSC2_SEMI])) + p->smooth[P_OSC2_DETUNE] * 0.01f;
+      ratio1=semitone_ratio(osc1_pitch);
+      ratio2=semitone_ratio(osc2_pitch);
+    }
+    const float bend_ratio=semitone_ratio(p->pitch_bend * 2.0f);
     float mix=0;
     for(int slot=0;slot<limit;++slot) {
     Voice* v=p->voices+slot;
     if (v->stage==ENV_IDLE) continue;
 
-      const float atk_ms = p->smooth[P_ENV_ATTACK];
-      const float dec_ms = p->smooth[P_ENV_DECAY];
-      const float sus = p->smooth[P_ENV_SUSTAIN];
-      const float rel_ms = p->smooth[P_ENV_RELEASE];
-      const float env = update_env(p, v, atk_ms, dec_ms, sus, rel_ms);
+      const float env = update_env(v, attack, decay, p->smooth[P_ENV_SUSTAIN], release);
 
       const float glide_ms = p->smooth[P_GLIDE_MS];
       if (glide_ms > 0.001f) {
-        const float glide_step = 1.0f - time_coef_ms(p, glide_ms);
+
         v->note_hz_current += (v->note_hz_target - v->note_hz_current) * glide_step;
       } else {
         v->note_hz_current = v->note_hz_target;
       }
 
-      const float base_hz = clamp(v->note_hz_current * semitone_ratio(p->pitch_bend * 2.0f), 10.0f, sr * kNyquistSafety);
-      const float osc1_pitch = static_cast<float>(nearest_int(p->smooth[P_OSC1_OCT])) * 12.0f + static_cast<float>(nearest_int(p->smooth[P_OSC1_SEMI])) + p->smooth[P_OSC1_DETUNE] * 0.01f;
-      const float osc2_pitch = static_cast<float>(nearest_int(p->smooth[P_OSC2_OCT])) * 12.0f + static_cast<float>(nearest_int(p->smooth[P_OSC2_SEMI])) + p->smooth[P_OSC2_DETUNE] * 0.01f;
+      const float base_hz = clamp(v->note_hz_current * bend_ratio, 10.0f, sr * kNyquistSafety);
 
-      float osc1_hz = clamp(base_hz * semitone_ratio(osc1_pitch), 10.0f, sr * kNyquistSafety);
-      float osc2_hz = clamp(base_hz * semitone_ratio(osc2_pitch), 10.0f, sr * kNyquistSafety);
+
+      float osc1_hz = clamp(base_hz * ratio1, 10.0f, sr * kNyquistSafety);
+      float osc2_hz = clamp(base_hz * ratio2, 10.0f, sr * kNyquistSafety);
       float sub_hz = clamp(base_hz * 0.5f, 10.0f, sr * kNyquistSafety);
 
       const float lfo_depth = clamp(p->smooth[P_LFO_DEPTH], 0.0f, 1.0f);
