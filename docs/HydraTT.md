@@ -1,21 +1,21 @@
-# HydraTT · R1 para S2400
+# HydraTT · R1 for S2400
 
-Sintetizador con legato, polifonía y transición entre tablas. Los cuatro mandos nuevos siguen a los 29 originales.
+HydraTT adds legato, polyphony and waveform morphing. The four new controls follow the original 29.
 
-[Compilación e instalación](../README.md) · [Mediciones R1](HydraTT-resultados.txt)
+[Build and installation](../README.md) · [Measurements R1](HydraTT-resultados.txt)
 
-## Qué probar
+## Listening test
 
-1. **Neon Bass.** Deja Voices a 1. Mantén un la, pulsa el la de la octava superior y suelta solo el segundo. Debe volver el primero. Compara Legato apagado y encendido. Con Legato activo se conserva la envolvente y la fase entre notas solapadas. Prueba Glide a 0 y a 24 ms.
-2. **Hyper Pad.** Con el instrumento en silencio, elige Voices a 4 y toca un acorde de tres notas. Suéltalas de una en una. Cada voz tiene sus propios osciladores, ruido, envolvente y filtro. Al agotar las voces se reutiliza primero la cola más débil y después la voz más antigua. Las notas repetidas de la misma altura comparten voz y se mezclan los canales MIDI.
-3. **Tables.** Compara 0 y 1 con notas agudas. El modo normal suaviza sierra y pulso con polyBLEP y corrige el reinicio de Sync según el instante del cruce. Tables sustituye la sierra, el pulso y la parte de sierra de Mutant por tablas con distintos números de armónicos. El sonido de los ajustes previos puede cambiar.
-4. **Morph.** Pon Wave1 en sierra y Wave2 en seno. Con Bal en −1, FMamt, Sub y Noise a cero, barre Morph de 0 a 1. El primer oscilador pasa de la forma 1 a la forma 2 conservando su afinación. Funciona con y sin tablas.
+1. **Neon Bass.** Leave Voices at 1. Hold an A, play the A an octave higher and release just the upper note. The lower note should return. Toggle Legato. When enabled, overlapping notes share the envelope and oscillator phase. Try Glide at 0 and 24 ms.
+2. **Hyper Pad.** While silent, set Voices to 4. Play a triad and release one key at a time. Each voice has its own oscillators, noise, envelope and filter. When all voices are busy, the quietest tail goes first, then the oldest voice. Repeated notes at the same pitch share a voice. MIDI channels are merged.
+3. **Tables.** Compare 0 and 1 on high notes. Normal mode smooths saw and pulse waves with polyBLEP and adjusts Sync resets for the exact crossing time. Tables uses wavetables with different harmonic counts for saw, pulse and the saw component of Mutant. Existing patches may sound different.
+4. **Morph.** Set Wave1 to saw, Wave2 to sine and Bal to −1. Zero FMamt, Sub and Noise. Sweep Morph from 0 to 1. Oscillator 1 moves between the two waveforms at a constant pitch, with or without Tables.
 
-Cambia Voices entre frases. Cambiar entre mono y polifonía reinicia las voces y bajar el número elimina las que queden fuera. La mezcla se ajusta por la raíz cuadrada del número de voces elegido. El rango 1–128 corresponde a las alturas MIDI disponibles y no garantiza capacidad en la tarjeta. Empieza por 1 y prueba 2 y 4 antes de aumentar.
+Change Voices between phrases. Switching between mono and poly resets the voices. Reducing the count drops voices outside the new range. The mix scales with the square root of the selected count. The 1–128 range reflects MIDI pitches. Hardware capacity still needs checking. Start at 1 and try 2 and 4 before going higher.
 
 ## Panel
 
-| Página | A | B | C | D |
+| Page | A | B | C | D |
 |---|---|---|---|---|
 | 1 | Wave1 | Shape1 | PW1 | Oct1 |
 | 2 | Semi1 | Tune1 | Wave2 | Lvl2 |
@@ -27,9 +27,9 @@ Cambia Voices entre frases. Cambiar entre mono y polifonía reinicia las voces y
 | 8 | Glide | Legato | Voices | Tables |
 | 9 | Morph | — | — | — |
 
-## Recetas de partida
+## Starting patches
 
-| Mando | Neon Bass | Hyper Pad |
+| Control | Neon Bass | Hyper Pad |
 |---|---|---|
 | Wave1 | 0 | 1 |
 | Shape1 | 0.35 | 0.54 |
@@ -61,16 +61,14 @@ Cambia Voices entre frases. Cambiar entre mono y polifonía reinicia las voces y
 | Drive | 0.28 | 0.12 |
 | Glide | 24.00 | 8.00 |
 
-## Pruebas y alcance
+## Design and verification
 
-Se conservaron los 29 mandos originales. Legato, Voices, Tables y Morph ocupan los puertos 32 a 35. El ajuste inicial es mono con Legato, Tables y Morph a cero. La reserva se hace al crear la instancia. Las tablas se preparan antes de procesar audio.
+The original 29 controls are unchanged. Legato, Voices, Tables and Morph use ports 32–35. The default is mono with the other three controls at zero. Memory is allocated at instantiation and tables are ready before audio processing.
 
-Dos compilaciones ARM64 idénticas. En QEMU a 44,1 y 48 kHz, la secuencia de prueba produjo 440, 880 y 440 Hz con Glide a 0 y 16 ms. El evento MIDI de la muestra 83 produjo audio en la 84 tras el filtro. Con 1 a 4 voces a 48 kHz, repartir los eventos en varios bloques dio la misma salida que enviarlos en uno. CC120 silenció la salida. Los extremos y el punto medio de Morph tuvieron un error inferior a 0,000001 en la prueba aislada.
+Two ARM64 builds were identical. In QEMU at 44.1 and 48 kHz, the test sequence produced 440, 880 and 440 Hz with Glide at 0 and 16 ms. MIDI at sample 83 produced filtered audio at 84. With 1–4 voices at 48 kHz, splitting events across blocks matched a single block. CC120 silenced the output. Isolated Morph endpoint and midpoint errors were below 0.000001.
 
-El acorde de tres notas de Hyper Pad con cuatro voces, tablas activadas y ruido desactivado coincidió con la suma de las tres voces por separado, incluidas las colas. En Neon Bass, a 48 kHz con notas MIDI de 84 a 108, la proporción media de energía desde 12 kHz fue 0,183 % en la versión anterior, 0,121 % en R1 con Tables a cero y 0,107 % con Tables activo. Esa medida incluye armónicos musicales. No aísla el aliasing. Los tiempos del emulador aumentaron aproximadamente un 5,5 % y un 15,5 % respectivamente frente a la versión previa en esa prueba. No predicen el consumo de CPU de la S2400.
+With four voices, Tables on and noise off, the Hyper Pad triad matched the sum of the individual notes including tails. For Neon Bass at 48 kHz on MIDI notes 84–108, mean energy at or above 12 kHz was 0.183% previously, 0.121% in R1 with Tables off and 0.107% with Tables on. This includes musical harmonics and cannot isolate aliasing. Emulator times rose about 5.5% and 15.5% respectively. These figures cannot predict S2400 CPU use.
 
-En [el registro de medidas](HydraTT-resultados.txt), NEON usa −1 para el binario previo, 0 para el modo normal y 1 para las tablas. La prueba de fallo de reserva y reintento se hizo en una copia instrumentada aparte.
+In the [measurement log](HydraTT-resultados.txt), NEON uses −1 for the previous binary, 0 for normal mode and 1 for Tables. An instrumented copy covered allocation failure and retry. Panel layout, sound and performance still need checking on the physical card.
 
-Falta probar el panel, la escucha y el rendimiento en la tarjeta física.
-
-Código base [TTplugs/HydraTT](https://github.com/TTplugs/HydraTT/tree/34824e9a19b8cd8de0eae691dfc84bc8615770fe).
+Base revision [TTplugs/HydraTT](https://github.com/TTplugs/HydraTT/tree/34824e9a19b8cd8de0eae691dfc84bc8615770fe).
